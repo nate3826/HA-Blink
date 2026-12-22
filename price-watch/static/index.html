@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Price Watch</title>
+<style>
+:root{color-scheme:light dark;--bg:#f4f6f5;--card:#fff;--ink:#17211d;--soft:#5b6963;--line:#d9e0dc;--sale:#0b7a4b;--on:#fff;--bad:#a63a1e}
+@media(prefers-color-scheme:dark){:root{--bg:#121715;--card:#1b2220;--ink:#e8eeeb;--soft:#9daba5;--line:#313b37;--sale:#4fd198;--on:#08261a;--bad:#ff9d80}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+main{max-width:720px;margin:auto;padding:24px 16px 64px}
+header,.row{display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+h1{font-size:1.4rem;margin:0}h2{font-size:1.1rem;margin:0;overflow-wrap:anywhere}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin-top:16px}
+.card.sale{border:2px solid var(--sale)}
+label{display:block;margin:12px 0 0;font-weight:600;font-size:.92rem}
+label small{display:block;font-weight:400;color:var(--soft)}
+input,textarea{width:100%;font:inherit;padding:9px 11px;margin-top:4px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink)}
+button{font:inherit;padding:8px 14px;border-radius:8px;border:1px solid var(--line);background:transparent;color:var(--ink);cursor:pointer}
+button.main{background:var(--sale);color:var(--on);border-color:var(--sale);font-weight:600}
+button:disabled{opacity:.55;cursor:default}
+:focus-visible{outline:2px solid var(--sale);outline-offset:2px}
+.price{font-size:1.7rem;font-weight:700;font-variant-numeric:tabular-nums}
+.tag{font-size:.85rem;font-weight:600;color:var(--soft)}.sale .tag{color:var(--sale)}
+.soft{color:var(--soft);font-size:.92rem;margin:4px 0}.bad{color:var(--bad);font-size:.92rem;margin:4px 0;overflow-wrap:anywhere}
+a{color:inherit}ul{margin:8px 0;padding-left:20px;overflow-wrap:anywhere}
+summary{cursor:pointer;margin-top:10px;font-size:.92rem}.actions{margin-top:14px;justify-content:flex-start}
+[hidden]{display:none!important}
+</style>
+</head>
+<body><main>
+<header><h1>Price Watch</h1><button id="toggle" aria-expanded="false">Settings</button></header>
+
+<form id="settings" class="card" hidden>
+  <h2>Settings</h2>
+  <label id="haRow">Home Assistant notify action<small>For example notify.mobile_app_my_phone</small><input name="ha_service"></label>
+  <label>ntfy topic<small>Install the free ntfy app and subscribe to this topic. Anyone who knows it can read your alerts, so make it hard to guess.</small><input name="ntfy_topic" autocomplete="off"></label>
+  <label>ntfy server<input name="ntfy_server" type="url"></label>
+  <label>SerpApi key<small id="serpState"></small><input name="serpapi_key" type="password" autocomplete="off"></label>
+  <label>Keepa key<small id="keepaState"></small><input name="keepa_key" type="password" autocomplete="off"></label>
+  <label>Currency<input name="currency" maxlength="3"></label>
+  <p class="bad" role="alert"></p><p class="soft" role="status"></p>
+  <div class="row actions"><button class="main">Save settings</button><button type="button" id="test">Send test notification</button></div>
+</form>
+<p id="warn" class="bad" hidden>Notifications aren't set up yet. Open Settings to add your phone.</p>
+
+<form id="add" class="card">
+  <h2 id="formTitle">Add an item</h2>
+  <label>Name<small>Be specific, such as a brand and model number</small><input name="name" required maxlength="200"></label>
+  <label>Store links<small id="linkHint"></small><textarea name="links" rows="3"></textarea></label>
+  <details><summary>More options</summary>
+    <label>Lowest price in the past year, if you know it<small>Lets alerts start right away</small><input name="known_low" inputmode="decimal"></label>
+    <label>Ignore search results below<small>Keeps out accessories and parts</small><input name="min_price" inputmode="decimal"></label>
+    <label>Ignore search results containing<small>Words separated by spaces, such as case cover</small><input name="exclude"></label>
+  </details>
+  <p class="bad" role="alert"></p>
+  <div class="row actions"><button class="main">Add item</button><button type="button" id="cancel" hidden>Cancel</button></div>
+</form>
+<section id="items" aria-live="polite"></section>
+</main>
+<script>
+const $ = s => document.querySelector(s), add = $('#add'), settings = $('#settings');
+let data = null, editing = null;
+function el(tag, props = {}, ...kids) { const n = Object.assign(document.createElement(tag), props); n.append(...kids.filter(k => k != null)); return n; }
+function money(c) { try { return new Intl.NumberFormat(undefined, {style: 'currency', currency: data.settings.currency}).format(c / 100); } catch { return (c / 100).toFixed(2); } }
+const plain = c => c ? (c / 100).toFixed(2) : '';
+async function api(method, path, body) {
+  let r; try { r = await fetch('api/' + path, {method, headers: {'Content-Type': 'application/json'}, body: method === 'GET' ? undefined : JSON.stringify(body || {})}); }
+  catch { throw new Error("Can't reach Price Watch. Is it still running?"); }
+  const out = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(out.error || 'Something went wrong.');
+  return out;
+}
+async function busy(button, text, work, errorBox) {
+  const old = button.textContent; button.disabled = true; button.textContent = text; errorBox.textContent = '';
+  try { await work(); } catch (e) { errorBox.textContent = e.message; }
+  button.disabled = false; if (button.textContent === text) button.textContent = old;
+}
+function storeLink(o) { return /^https?:\/\//i.test(o.url) ? el('a', {href: o.url, target: '_blank', rel: 'noopener noreferrer', textContent: o.store}) : o.store; }
+function card(i) {
+  const best = i.offers[0], err = el('p', {className: 'bad'});
+  const tag = {sale: 'On sale', high: 'Not on sale', learning: 'Building price history', waiting: 'No price yet'}[i.state];
+  const c = el('article', {className: 'card ' + i.state}, el('div', {className: 'row'}, el('h2', {textContent: i.name}), el('span', {className: 'tag', textContent: tag})));
+  if (best) c.append(el('div', {}, el('span', {className: 'price', textContent: money(best.price)}), ' at ', storeLink(best)));
+  if (i.low) c.append(el('p', {className: 'soft', textContent:
+    `${i.full_year ? '365-day low' : 'Lowest since you added it'}: ${money(i.low.price)}${i.low.day ? ' on ' + new Date(i.low.day + 'T12:00').toLocaleDateString() : ''}.${i.state === 'learning' ? '' : ` Counts as a sale at ${money(i.threshold)} or less.`}`}));
+  if (i.state === 'learning') c.append(el('p', {className: 'soft', textContent: "The yearly low isn't known yet, so you'll be alerted when the price falls at least 10%. Edit the item to enter the low yourself."}));
+  if (i.offers.length > 1) c.append(el('details', {}, el('summary', {textContent: 'Lowest prices found'}), el('ul', {}, ...i.offers.map(o => el('li', {}, money(o.price) + ' at ', storeLink(o), o.title ? ': ' + o.title : '')))));
+  i.errors.forEach(e => c.append(el('p', {className: 'bad', textContent: e})));
+  c.append(el('p', {className: 'soft', textContent: i.checked ? 'Checked ' + new Date(i.checked * 1000).toLocaleString() : 'Not checked yet'}));
+  const check = el('button', {textContent: 'Check now'}), edit = el('button', {textContent: 'Edit'}), del = el('button', {textContent: 'Remove'});
+  check.onclick = () => busy(check, 'Checking…', async () => { await api('POST', `items/${i.id}/check`); await load(); }, err);
+  edit.onclick = () => startEdit(i);
+  del.onclick = () => { if (confirm(`Remove ${i.name} and its price history?`)) busy(del, 'Removing…', async () => { await api('DELETE', 'items/' + i.id); if (editing === i.id) stopEdit(); await load(); }, err); };
+  c.append(err, el('div', {className: 'row actions'}, check, edit, del));
+  return c;
+}
+function startEdit(i) {
+  editing = i.id; const f = add.elements;
+  f.name.value = i.name; f.links.value = i.links.join('\n'); f.known_low.value = plain(i.known_low); f.min_price.value = plain(i.min_price); f.exclude.value = i.exclude;
+  add.querySelector('details').open = true; $('#formTitle').textContent = 'Edit item'; add.querySelector('.main').textContent = 'Save item'; $('#cancel').hidden = false;
+  add.scrollIntoView({block: 'start'}); f.name.focus();
+}
+function stopEdit() { editing = null; add.reset(); add.querySelector('details').open = false; add.querySelector('.bad').textContent = ''; $('#formTitle').textContent = 'Add an item'; add.querySelector('.main').textContent = 'Add item'; $('#cancel').hidden = true; }
+async function load() {
+  data = await api('GET', 'overview'); const s = data.settings;
+  $('#warn').hidden = !!(s.ntfy_topic || (s.in_home_assistant && s.ha_service));
+  $('#linkHint').textContent = s.has_serpapi_key ? 'Optional. Stores are also searched by name. One link per line.' : 'One product page per line. To search stores by name instead, add a SerpApi key in Settings.';
+  $('#items').replaceChildren(...data.items.map(card));
+}
+function fillSettings() {
+  const s = data.settings, f = settings.elements;
+  for (const k of ['ha_service', 'ntfy_topic', 'ntfy_server', 'currency']) f[k].value = s[k];
+  $('#haRow').hidden = !s.in_home_assistant;
+  $('#serpState').textContent = 'Searches stores by name. ' + (s.has_serpapi_key ? 'Saved. Leave blank to keep it.' : 'Not set.');
+  $('#keepaState').textContent = 'Amazon prices with a full year of history. ' + (s.has_keepa_key ? 'Saved. Leave blank to keep it.' : 'Not set.');
+}
+$('#toggle').onclick = () => { settings.hidden = !settings.hidden; $('#toggle').setAttribute('aria-expanded', !settings.hidden); if (!settings.hidden && data) fillSettings(); };
+$('#cancel').onclick = stopEdit;
+add.onsubmit = e => { e.preventDefault(); const f = Object.fromEntries(new FormData(add)); f.links = f.links.split('\n');
+  busy(add.querySelector('.main'), 'Checking prices…', async () => { await api(editing ? 'PUT' : 'POST', editing ? 'items/' + editing : 'items', f); stopEdit(); await load(); }, add.querySelector('.bad')); };
+settings.onsubmit = e => { e.preventDefault(); const ok = settings.querySelector('[role=status]'); ok.textContent = '';
+  busy(settings.querySelector('.main'), 'Saving…', async () => { await api('PUT', 'settings', Object.fromEntries(new FormData(settings))); settings.elements.serpapi_key.value = settings.elements.keepa_key.value = ''; await load(); fillSettings(); ok.textContent = 'Saved.'; }, settings.querySelector('.bad')); };
+$('#test').onclick = () => { const ok = settings.querySelector('[role=status]'); ok.textContent = ''; busy($('#test'), 'Sending…', async () => { await api('POST', 'test'); ok.textContent = 'Sent. Check your phone.'; }, settings.querySelector('.bad')); };
+const refresh = () => load().catch(e => { $('#items').replaceChildren(el('p', {className: 'bad', textContent: e.message})); });
+refresh(); setInterval(() => { if (!document.hidden && !$('#items').contains(document.activeElement)) refresh(); }, 60000);
+</script></body></html>

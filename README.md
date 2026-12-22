@@ -65,3 +65,8 @@ logger:
     custom_components.blink_liveview: debug
     blinkpy.livestream: debug
 ```
+
+## Also in this repository
+
+[Price Watch](price-watch/README.md): a separate app that notifies you when an
+item is near its lowest price of the past year.
